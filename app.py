@@ -46,15 +46,20 @@ def _load_or_create_secret_key():
     env_key = os.environ.get("SECRET_KEY")
     if env_key:
         return env_key
+
     key_file = os.path.join(os.path.dirname(__file__), "data", "secret_key")
-    if os.path.exists(key_file):
-        with open(key_file) as f:
-            return f.read().strip()
     os.makedirs(os.path.dirname(key_file), exist_ok=True)
-    key = os.urandom(32).hex()
-    with open(key_file, "w") as f:
-        f.write(key)
-    return key
+    key_lock = FileLock(f"{key_file}.lock", timeout=10)
+
+    with key_lock:
+        if os.path.exists(key_file):
+            with open(key_file) as f:
+                return f.read().strip()
+
+        key = os.urandom(32).hex()
+        with open(key_file, "w") as f:
+            f.write(key)
+        return key
 
 
 app.secret_key = _load_or_create_secret_key()
