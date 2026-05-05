@@ -4,6 +4,8 @@ let selectedServer = "ebook";
 let currentUser = null;
 let editingUsername = null;
 let cachedAvailability = null;
+let requestsRefreshInFlight = false;
+const REQUESTS_AUTO_REFRESH_MS = 10000;
 
 const DISCOVERY_CATEGORIES = [
     { key: "new_releases", title: "New Releases" },
@@ -85,7 +87,7 @@ document.querySelectorAll(".sidebar-link").forEach((link) => {
         document.querySelectorAll(".page").forEach((p) => p.classList.remove("active"));
         const pageId = "page-" + link.dataset.page;
         document.getElementById(pageId).classList.add("active");
-        if (link.dataset.page === "requests") loadRequests();
+        if (link.dataset.page === "requests") refreshRequestsView();
         if (link.dataset.page === "settings") loadConfig();
         if (link.dataset.page === "users") { loadUsers(); loadLDAP(); loadOIDC(); }
         closeSidebar();
@@ -402,14 +404,66 @@ async function loadRequests() {
     }
 }
 
+function isRequestsPageActive() {
+    return document.getElementById("page-requests").classList.contains("active");
+}
+
+function formatRequestTimestamp(value) {
+    if (!value) return "";
+    const parsed = new Date(value);
+    if (Number.isNaN(parsed.getTime())) return "";
+    return parsed.toLocaleString();
+}
+
+function escapeHtml(value) {
+    return String(value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+}
+
+function truncateText(value, maxLength = 120) {
+    if (!value || value.length <= maxLength) return value || "";
+    return value.slice(0, maxLength - 1) + "…";
+}
+
+async function refreshRequestsView() {
+    if (requestsRefreshInFlight) return;
+    requestsRefreshInFlight = true;
+    try {
+        await fetch("/api/requests/refresh", { method: "POST" });
+        await loadRequests();
+    } finally {
+        requestsRefreshInFlight = false;
+    }
+}
+
+setInterval(() => {
+    if (!isRequestsPageActive() || document.hidden) return;
+    refreshRequestsView();
+}, REQUESTS_AUTO_REFRESH_MS);
+
 function renderRequest(req) {
     const cover = req.cover_url || "https://via.placeholder.com/50x75/1f2937/ec4899?text=N/A";
     const progress = req.progress || 0;
-    const fillClass = req.status === "completed" ? "complete" : req.status === "error" ? "error" : "";
 
     let statusDisplay;
+    let statusMeta = "";
     if (req.status === "pending") {
         statusDisplay = '<span class="status-label processing"><span class="spinner"></span> Queued</span>';
+        const queuedMeta = [];
+        if (req.attempts > 0) queuedMeta.push(`Attempts: ${req.attempts}`);
+        if (req.last_attempt_at) queuedMeta.push(`Last try: ${formatRequestTimestamp(req.last_attempt_at)}`);
+        if (req.next_retry_at) queuedMeta.push(`Next retry: ${formatRequestTimestamp(req.next_retry_at)}`);
+        if (queuedMeta.length) {
+            statusMeta += `<div class="request-meta">${queuedMeta.join(" · ")}</div>`;
+        }
+        if (req.last_transient_error) {
+            const message = truncateText(req.last_transient_error);
+            statusMeta += `<div class="request-meta" title="${escapeHtml(req.last_transient_error)}">Retrying after: ${escapeHtml(message)}</div>`;
+        }
     } else if (req.status === "processing") {
         statusDisplay = '<span class="status-label processing"><span class="spinner"></span> Processing</span>';
     } else if (req.status === "completed") {
@@ -439,6 +493,7 @@ function renderRequest(req) {
             </div>
             <div class="request-status">
                 ${statusDisplay}
+                ${statusMeta}
                 <button class="btn btn-small btn-danger delete-btn" data-id="${req.id}" style="margin-top: 0.4rem">Remove</button>
             </div>
         </div>`;
@@ -449,8 +504,7 @@ document.getElementById("refresh-btn").addEventListener("click", async () => {
     btn.disabled = true;
     btn.textContent = "Refreshing...";
     try {
-        await fetch("/api/requests/refresh", { method: "POST" });
-        await loadRequests();
+        await refreshRequestsView();
     } finally {
         btn.disabled = false;
         btn.textContent = "Refresh Status";

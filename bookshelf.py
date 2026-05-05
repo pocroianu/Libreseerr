@@ -7,9 +7,9 @@ import requests
 
 logger = logging.getLogger(__name__)
 
-LOOKUP_TIMEOUT = int(os.environ.get("BOOKSHELF_LOOKUP_TIMEOUT", "20"))
-AUTHOR_LOOKUP_TIMEOUT = int(os.environ.get("BOOKSHELF_AUTHOR_LOOKUP_TIMEOUT", "20"))
-API_TIMEOUT = int(os.environ.get("BOOKSHELF_API_TIMEOUT", "30"))
+LOOKUP_TIMEOUT = int(os.environ.get("BOOKSHELF_LOOKUP_TIMEOUT", "30"))
+AUTHOR_LOOKUP_TIMEOUT = int(os.environ.get("BOOKSHELF_AUTHOR_LOOKUP_TIMEOUT", "45"))
+API_TIMEOUT = int(os.environ.get("BOOKSHELF_API_TIMEOUT", "60"))
 
 
 class BookshelfClient:

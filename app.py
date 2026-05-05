@@ -5,7 +5,7 @@ import sys
 import threading
 import time
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import wraps
 from tempfile import NamedTemporaryFile
 
@@ -76,11 +76,13 @@ CONFIG_FILE = os.path.join(os.path.dirname(__file__), "data", "config.json")
 REQUESTS_FILE = os.path.join(os.path.dirname(__file__), "data", "requests.json")
 REQUESTS_LOCK_FILE = os.path.join(os.path.dirname(__file__), "data", "requests.lock")
 USERS_FILE = os.path.join(os.path.dirname(__file__), "data", "users.json")
-REQUEST_CLAIM_TTL_SECONDS = int(os.environ.get("REQUEST_CLAIM_TTL_SECONDS", "120"))
+REQUEST_CLAIM_TTL_SECONDS = int(os.environ.get("REQUEST_CLAIM_TTL_SECONDS", "600"))
 REQUEST_RECOVERY_SCAN_INTERVAL_SECONDS = int(
     os.environ.get("REQUEST_RECOVERY_SCAN_INTERVAL_SECONDS", "30")
 )
 REQUEST_RECOVERY_BATCH_SIZE = int(os.environ.get("REQUEST_RECOVERY_BATCH_SIZE", "10"))
+REQUEST_RETRY_BASE_SECONDS = int(os.environ.get("REQUEST_RETRY_BASE_SECONDS", "30"))
+REQUEST_RETRY_MAX_SECONDS = int(os.environ.get("REQUEST_RETRY_MAX_SECONDS", "600"))
 
 # In-memory state
 config = {"ebook": {}, "audiobook": {}, "ldap": {}, "oidc": {}}
@@ -91,6 +93,8 @@ requests_file_lock = FileLock(REQUESTS_LOCK_FILE, timeout=10)
 active_request_workers = set()
 active_request_workers_lock = threading.Lock()
 recovery_scan_lock = threading.Lock()
+retry_loop_started = False
+retry_loop_started_lock = threading.Lock()
 last_recovery_scan_at = 0.0
 
 # ─── Flask-Login Setup ───
@@ -256,6 +260,78 @@ def is_request_claim_stale(req: dict, now: datetime | None = None) -> bool:
     return (now - claimed_at).total_seconds() >= REQUEST_CLAIM_TTL_SECONDS
 
 
+def is_request_retry_due(req: dict, now: datetime | None = None) -> bool:
+    next_retry_at = parse_iso_datetime(req.get("next_retry_at"))
+    if next_retry_at is None:
+        return True
+    now = now or datetime.utcnow()
+    return next_retry_at <= now
+
+
+def get_request_retry_delay_seconds(attempts: int) -> int:
+    multiplier = max(attempts - 1, 0)
+    return min(REQUEST_RETRY_MAX_SECONDS, REQUEST_RETRY_BASE_SECONDS * (2 ** multiplier))
+
+
+def is_retryable_backend_error(exc: Exception) -> bool:
+    if isinstance(exc, (http_requests.exceptions.Timeout, http_requests.exceptions.ConnectionError)):
+        return True
+    if isinstance(exc, http_requests.exceptions.HTTPError):
+        response = exc.response
+        return bool(response is not None and 500 <= response.status_code < 600)
+    if isinstance(exc, http_requests.exceptions.RequestException):
+        return True
+    return False
+
+
+def schedule_request_retry(request_id: int, exc: Exception):
+    request_entry = get_request_entry(request_id) or {}
+    attempts = int(request_entry.get("attempts", 1))
+    delay_seconds = get_request_retry_delay_seconds(attempts)
+    next_retry_at = datetime.utcnow() + timedelta(seconds=delay_seconds)
+    app.logger.info(
+        "Request %s: re-queued after transient failure; retrying in %ss at %s",
+        request_id,
+        delay_seconds,
+        next_retry_at.isoformat(),
+    )
+
+    update_request_entry(
+        request_id,
+        status="pending",
+        progress=0,
+        error=None,
+        last_transient_error=str(exc),
+        next_retry_at=next_retry_at.isoformat(),
+        claimed_by=None,
+        claimed_at=None,
+    )
+
+
+def start_request_retry_loop():
+    global retry_loop_started
+
+    with retry_loop_started_lock:
+        if retry_loop_started:
+            return
+        retry_loop_started = True
+
+    def loop():
+        while True:
+            try:
+                maybe_schedule_request_recovery(force=True)
+            except Exception:
+                app.logger.exception("Request retry loop failed")
+            time.sleep(REQUEST_RECOVERY_SCAN_INTERVAL_SECONDS)
+
+    worker = threading.Thread(
+        target=loop,
+        daemon=True,
+        name=f"request-retry-loop-{os.getpid()}",
+    )
+    worker.start()
+
+
 def claim_request(request_id: int, *, claimed_by: str) -> dict | None:
     claimed_request = None
     now = utcnow_isoformat()
@@ -268,6 +344,8 @@ def claim_request(request_id: int, *, claimed_by: str) -> dict | None:
                 continue
             if req.get("status") != "pending":
                 return None
+            if not is_request_retry_due(req, current_time):
+                return None
 
             already_claimed = req.get("claimed_by")
             stale_claim = is_request_claim_stale(req, current_time)
@@ -277,6 +355,7 @@ def claim_request(request_id: int, *, claimed_by: str) -> dict | None:
             req["claimed_by"] = claimed_by
             req["claimed_at"] = now
             req["attempts"] = int(req.get("attempts", 0)) + 1
+            req["last_attempt_at"] = now
             req["updated_at"] = now
             claimed_request = deepcopy(req)
             return claimed_request
@@ -297,12 +376,15 @@ def claim_recoverable_requests(limit: int = REQUEST_RECOVERY_BATCH_SIZE) -> list
                 break
             if req.get("status") != "pending":
                 continue
+            if not is_request_retry_due(req, current_time):
+                continue
             if req.get("claimed_by") and not is_request_claim_stale(req, current_time):
                 continue
 
             req["claimed_by"] = f"recovery:{os.getpid()}"
             req["claimed_at"] = now
             req["attempts"] = int(req.get("attempts", 0)) + 1
+            req["last_attempt_at"] = now
             req["updated_at"] = now
             claimed_ids.append(req["id"])
 
@@ -398,6 +480,8 @@ def process_request_background(request_id: int, *, already_claimed: bool = False
                 request_id,
                 status="error",
                 error=f"{server_type} server is not configured",
+                last_transient_error=None,
+                next_retry_at=None,
                 claimed_by=None,
                 claimed_at=None,
             )
@@ -468,6 +552,8 @@ def process_request_background(request_id: int, *, already_claimed: bool = False
             status="processing",
             readarr_book_id=result.get("id"),
             error=None,
+            last_transient_error=None,
+            next_retry_at=None,
             claimed_by=None,
             claimed_at=None,
         )
@@ -479,19 +565,31 @@ def process_request_background(request_id: int, *, already_claimed: bool = False
         )
     except Exception as exc:
         request_entry = get_request_entry(request_id) or {}
-        app.logger.exception(
-            "Request %s: failed while processing %r by %r",
-            request_id,
-            request_entry.get("title", "Unknown"),
-            request_entry.get("author", "Unknown"),
-        )
-        update_request_entry(
-            request_id,
-            status="error",
-            error=str(exc),
-            claimed_by=None,
-            claimed_at=None,
-        )
+        if is_retryable_backend_error(exc):
+            app.logger.warning(
+                "Request %s: transient backend failure for %r by %r: %s",
+                request_id,
+                request_entry.get("title", "Unknown"),
+                request_entry.get("author", "Unknown"),
+                exc,
+            )
+            schedule_request_retry(request_id, exc)
+        else:
+            app.logger.exception(
+                "Request %s: failed while processing %r by %r",
+                request_id,
+                request_entry.get("title", "Unknown"),
+                request_entry.get("author", "Unknown"),
+            )
+            update_request_entry(
+                request_id,
+                status="error",
+                error=str(exc),
+                last_transient_error=None,
+                next_retry_at=None,
+                claimed_by=None,
+                claimed_at=None,
+            )
     finally:
         with active_request_workers_lock:
             active_request_workers.discard(request_id)
@@ -567,6 +665,7 @@ init_default_admin()
 if OIDC_AVAILABLE:
     oidc_helper.init_oidc(app, config)
 
+start_request_retry_loop()
 maybe_schedule_request_recovery(force=True)
 
 
@@ -1359,13 +1458,16 @@ def create_request():
         "created_at": now,
         "updated_at": now,
         "book_payload": build_request_book_payload(book_data),
-        "claimed_by": f"request:{os.getpid()}",
-        "claimed_at": now,
-        "attempts": 1,
+        "claimed_by": None,
+        "claimed_at": None,
+        "attempts": 0,
+        "last_attempt_at": None,
+        "last_transient_error": None,
+        "next_retry_at": now,
     }
 
     mutate_requests_history(lambda current_requests: current_requests.insert(0, request_entry))
-    start_request_worker(request_id, already_claimed=True)
+    start_request_worker(request_id)
 
     app.logger.info(
         "Queued request %s instantly: %r by %r",
@@ -1415,6 +1517,7 @@ def refresh_requests():
                     "status": "downloading",
                     "progress": progress,
                     "error": None,
+                    "last_transient_error": None,
                 }
                 if status == "completed":
                     updates["status"] = "completed"
@@ -1422,6 +1525,8 @@ def refresh_requests():
                 elif status in ("failed", "warning"):
                     updates["status"] = "error"
                     updates["error"] = queue_entry.get("errorMessage", "Download failed")
+                    updates["next_retry_at"] = None
+                    updates["last_transient_error"] = None
 
                 update_request_entry(req["id"], **updates)
                 continue
@@ -1437,6 +1542,8 @@ def refresh_requests():
                             status="completed",
                             progress=100,
                             error=None,
+                            last_transient_error=None,
+                            next_retry_at=None,
                         )
         except Exception:
             continue

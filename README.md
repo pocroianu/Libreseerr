@@ -111,17 +111,17 @@ Click **Test Connection** to verify each server is reachable, then **Save**.
 3. Click a book card to open the download dialog.
 4. Select **ebook** or **audiobook**, choose a quality profile and root folder, then click **Download**.
 5. Switch to the **Requests** page to monitor progress.
-6. Click **Refresh Status** to poll your server for the latest download status.
+6. The Requests page auto-refreshes while open, and you can still click **Refresh Status** for an immediate update.
 
 Status indicators on the Requests page:
 
 | Status | Meaning |
 |---|---|
-| **Queued** | Request has been accepted and is waiting for the background worker to submit it |
+| **Queued** | Request has been accepted and is waiting to be submitted or retried after a transient backend failure |
 | **Processing** | Book has been sent to the server but is not yet in the download queue |
 | **Downloading** | Book is actively downloading (progress bar shown) |
 | **Completed** | Download finished and file is available in the server |
-| **Error** | Download failed (error message shown) |
+| **Error** | Download failed with a terminal backend or configuration error |
 
 ## Async Request Processing
 
@@ -133,7 +133,9 @@ When a user clicks **Download**:
 1. The request is saved immediately with status `pending`.
 2. The browser receives a `202 Accepted` response right away.
 3. A background worker sends the book to the configured backend.
-4. The request status changes to `processing`, `downloading`, `completed`, or `error`.
+4. Transient backend failures keep the request queued and schedule another retry automatically.
+5. Once the backend accepts the book, the request status changes to `processing`, `downloading`, or `completed`.
+6. Only terminal backend or configuration errors change the request to `error`.
 
 This avoids browser timeouts when Bookshelf or metadata providers are slow.
 
@@ -172,12 +174,14 @@ The redirect URI to register at your IdP is `https://<your-libreseerr-host>/api/
 |---|---|---|
 | `PYTHONUNBUFFERED` | Ensures Python logs appear immediately in container output | `1` |
 | `SECRET_KEY` | Flask session secret key. Set this to a stable value in production | Auto-generated on first run |
-| `BOOKSHELF_LOOKUP_TIMEOUT` | Timeout in seconds for Bookshelf `/book/lookup` calls | `20` |
-| `BOOKSHELF_AUTHOR_LOOKUP_TIMEOUT` | Timeout in seconds for Bookshelf `/author/lookup` calls | `20` |
-| `BOOKSHELF_API_TIMEOUT` | Timeout in seconds for Bookshelf add/update API calls | `30` |
-| `REQUEST_CLAIM_TTL_SECONDS` | How long a queued request lease stays valid before recovery can reclaim it | `120` |
+| `BOOKSHELF_LOOKUP_TIMEOUT` | Timeout in seconds for Bookshelf `/book/lookup` calls | `30` |
+| `BOOKSHELF_AUTHOR_LOOKUP_TIMEOUT` | Timeout in seconds for Bookshelf `/author/lookup` calls | `45` |
+| `BOOKSHELF_API_TIMEOUT` | Timeout in seconds for Bookshelf add/update API calls | `60` |
+| `REQUEST_CLAIM_TTL_SECONDS` | How long a queued request lease stays valid before recovery can reclaim it | `600` |
 | `REQUEST_RECOVERY_SCAN_INTERVAL_SECONDS` | Minimum interval between background recovery scans | `30` |
 | `REQUEST_RECOVERY_BATCH_SIZE` | Maximum number of pending requests reclaimed per recovery scan | `10` |
+| `REQUEST_RETRY_BASE_SECONDS` | Base delay in seconds before retrying a transient backend failure | `30` |
+| `REQUEST_RETRY_MAX_SECONDS` | Maximum delay in seconds between queued retry attempts | `600` |
 
 All application configuration (server URLs, API keys, and server software type) is managed through the web UI and stored in `/app/data/config.json`.
 
